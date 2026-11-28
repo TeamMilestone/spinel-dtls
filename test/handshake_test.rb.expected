@@ -1,0 +1,18 @@
+[:rounds, 3, :within_mtu, true]
+["DTLSv1.2", "DTLSv1.2"]
+["SRTP_AEAD_AES_128_GCM", "SRTP_AEAD_AES_128_GCM"]
+[60, true, #<Encoding:BINARY (ASCII-8BIT)>]
+true
+false
+true
+true
+32
+20
+"/CN=sinchon"
+true
+"Mapo bridge"
+:wait_readable
+"\x00\xFFbinary"
+false
+nil
+[true, true]

@@ -1,0 +1,10 @@
+[package]
+name = "dtls"
+version = "0.1.0"
+sources = ["dtls_ext.c"]
+
+[native]
+pkg_config = ["openssl"]
+
+# DTLS over datagrams the program carries (DTLS-SRTP, RFC 5764), on the
+# system's OpenSSL 3.0 or later. Published as spinel-dtls; `require "dtls"`.

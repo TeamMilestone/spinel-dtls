@@ -1,0 +1,10 @@
+true
+""
+true
+"/CN=yeouido.example"
+[true, true]
+true
+true
+""
+[DTLS::Error, "the private key does not match the certificate"]
+DTLS::Error

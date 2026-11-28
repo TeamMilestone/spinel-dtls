@@ -1,0 +1,8 @@
+DTLS::Error
+[:error, DTLS::Error]
+[:error, DTLS::Error]
+[true, true]
+[nil, nil]
+:wait_readable
+[DTLS::WaitReadable, true]
+"connection is closed"
