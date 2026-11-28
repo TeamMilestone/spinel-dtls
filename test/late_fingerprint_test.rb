@@ -71,6 +71,28 @@ client.expected_peer_fingerprint = "sha-256 " + sctx.fingerprint
 3.times { round(client, server) }
 p [client.handshake_completed?, server.handshake_completed?]
 
+# every record of a datagram is looked at, not the first: the client's
+# ClientHello record put in front of each datagram of its next flight does
+# not carry that flight past the hold
+client = DTLS::Connection.new(cctx).set_connect_state
+server = DTLS::Connection.new(wait_s).set_accept_state
+client.do_handshake(exception: false)
+hello = client.bio_read_all
+hello.each { |d| server.bio_write(d) }
+server.do_handshake(exception: false)
+first = hello[0].byteslice(0, 13 + hello[0].getbyte(11) * 256 + hello[0].getbyte(12))
+server.bio_read_all.each { |d| client.bio_write(d) }
+client.do_handshake(exception: false)
+client.bio_read_all.each { |d| server.bio_write(first + d) }
+p step(server)
+p [server.waiting_for_fingerprint?, server.handshake_completed?]
+server.expected_peer_fingerprint = sctx.fingerprint      # not the client's
+# OpenSSL 3.5 and later read on past the repeated ClientHello and refuse the
+# certificate; 3.0 drops the rest of such a datagram and waits. Either way
+# the handshake does not complete.
+r = step(server)
+p [server.handshake_completed?, r == :wait_readable || r.to_s.include?("matches no expected fingerprint")]
+
 # without require_peer_fingerprint: a server whose first flight asked for no
 # certificate cannot check one any more
 client = DTLS::Connection.new(cctx).set_connect_state

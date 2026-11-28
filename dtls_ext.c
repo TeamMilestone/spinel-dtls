@@ -372,7 +372,7 @@ const char *dtls_ctx_cert_der(void *ctx) {
 #define DTLS_MAX_EXPECTED 8
 
 /* why the handshake failed, when it was this package that failed it */
-enum { DTLS_FAIL_NONE, DTLS_FAIL_FINGERPRINT, DTLS_FAIL_SRTP };
+enum { DTLS_FAIL_NONE, DTLS_FAIL_FINGERPRINT, DTLS_FAIL_SRTP, DTLS_FAIL_NO_FINGERPRINT };
 
 typedef struct {
   SSL *ssl;
@@ -415,6 +415,15 @@ static int dtls_verify(int ok, X509_STORE_CTX *store) {
   if (c->require_srtp && !SSL_is_server(ssl) && !SSL_get_selected_srtp_profile(ssl)) {
     c->failure = DTLS_FAIL_SRTP;
     X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+    return 0;
+  }
+  /* A certificate that reaches verification while the fingerprint is still
+     awaited got past the hold, however its datagram was put together: it
+     is refused, so a handshake that requires a fingerprint never completes
+     without one. */
+  if (c->await_fp && c->n_expected == 0) {
+    c->failure = DTLS_FAIL_NO_FINGERPRINT;
+    X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_REJECTED);
     return 0;
   }
   c->leaf_seen = 1;
@@ -509,20 +518,29 @@ static int dtls_awaiting(dtls_conn *c) {
   return c->await_fp && c->n_expected == 0 && !SSL_is_init_finished(c->ssl);
 }
 
-/* What may go on while the fingerprint is awaited: an alert, and the
+/* What may go on while the fingerprint is awaited: alerts, and the
    handshake message that comes before the peer's certificate -- a server's
-   ClientHello (all its fragments), a client's HelloVerifyRequest. The
-   rest of the peer's flight carries or follows its certificate, and is
-   held. */
+   ClientHello (all its fragments), a client's HelloVerifyRequest. A
+   datagram goes on only if every record in it is one of those and the
+   records account for all of it: DTLS puts several records in a datagram,
+   and one allowed record in front must not carry the rest of the flight
+   past the hold. Anything else is held. */
 static int dtls_holds(dtls_conn *c, const unsigned char *d, size_t len) {
-  if (len < 13) return 0;                       /* no record: OpenSSL drops it */
-  if (d[0] == 21) return 0;                     /* alert */
-  int epoch = (d[3] << 8) | d[4];
-  if (d[0] == 22 && epoch == 0 && len >= 14) {
-    int msg = d[13];
-    if (SSL_is_server(c->ssl) ? msg == 1 : msg == 3) return 0;
+  int allowed = SSL_is_server(c->ssl) ? 1 : 3;   /* ClientHello : HelloVerifyRequest */
+  size_t at = 0;
+  if (len == 0) return 1;
+  while (at < len) {
+    if (len - at < 13) return 1;                 /* a partial record header */
+    const unsigned char *r = d + at;
+    size_t rlen = ((size_t)r[11] << 8) | r[12];
+    if (rlen > len - at - 13) return 1;          /* a record longer than what is left */
+    int epoch = (r[3] << 8) | r[4];
+    int ok = r[0] == 21 ||
+             (r[0] == 22 && epoch == 0 && rlen >= 1 && r[13] == allowed);
+    if (!ok) return 1;
+    at += 13 + rlen;
   }
-  return 1;
+  return 0;
 }
 
 #define DTLS_MAX_HELD 64
@@ -644,6 +662,9 @@ int dtls_conn_handshake(void *vc) {
   if (c->failure == DTLS_FAIL_FINGERPRINT) {
     ERR_clear_error();
     snprintf(dtls_err, sizeof dtls_err, "the peer's certificate matches no expected fingerprint");
+  } else if (c->failure == DTLS_FAIL_NO_FINGERPRINT) {
+    ERR_clear_error();
+    snprintf(dtls_err, sizeof dtls_err, "the peer's certificate arrived before any expected fingerprint");
   } else if (c->failure == DTLS_FAIL_SRTP) {
     ERR_clear_error();
     snprintf(dtls_err, sizeof dtls_err, "no SRTP profile in common");

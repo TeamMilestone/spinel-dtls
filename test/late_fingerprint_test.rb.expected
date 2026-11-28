@@ -10,6 +10,9 @@ false
 [:wait_readable, :wait_readable]
 [:wait_fingerprint, :wait_readable]
 [true, true]
+:wait_fingerprint
+[true, false]
+[false, true]
 "the server's first flight asked for no certificate: set require_peer_cert or require_peer_fingerprint on the context"
 "the peer's certificate was already verified: compare peer_fingerprint instead"
 "the handshake is complete: compare peer_fingerprint instead"

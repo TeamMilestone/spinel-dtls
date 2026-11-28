@@ -12,7 +12,7 @@
 require "openssl"
 
 module DTLS
-  VERSION = "0.3.0"
+  VERSION = "0.3.1"
 
   # protocol versions, as OpenSSL numbers them, for min_version= / max_version=
   DTLS1_VERSION = 0xFEFF
