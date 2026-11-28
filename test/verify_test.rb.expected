@@ -1,0 +1,14 @@
+[:up, :up]
+[:up, :up]
+[:got_bad_certificate, "the peer's certificate matches no expected fingerprint"]
+["the peer's certificate matches no expected fingerprint", :got_bad_certificate]
+:no_peer_certificate
+"not a SHA256 fingerprint"
+"not a SHA512 fingerprint"
+"unknown digest MD0"
+"not a SHA256 fingerprint"
+[:got_handshake_failure, "no SRTP profile in common"]
+[:got_handshake_failure, "no SRTP profile in common"]
+["no SRTP profile in common", :got_handshake_failure]
+[:up, :up]
+["SRTP_AES128_CM_SHA1_80", "SRTP_AES128_CM_SHA1_80"]

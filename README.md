@@ -20,8 +20,11 @@ program's own `OpenSSL::X509::Certificate` and `OpenSSL::PKey` objects.
 ## Install
 
 ```sh
-spin add dtls --git https://github.com/TeamMilestone/spinel-dtls
+spin add dtls --git https://github.com/TeamMilestone/spinel-dtls --ref v0.2.0
 ```
+
+`--ref` takes a tag or a branch (spin clones with `git clone --branch`), not a
+commit SHA; each release is tagged `vX.Y.Z`.
 
 It needs OpenSSL's headers and libraries (`libssl-dev` on Debian and Ubuntu,
 `openssl@3` from Homebrew). spin compiles the package's C with the flags
@@ -41,32 +44,45 @@ require "socket"
 ctx = DTLS::Context.new
 ctx.generate_certificate("media")            # self-signed P-256
 ctx.tlsext_use_srtp = "SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80"
-ctx.require_peer_cert = true                  # any chain; checked by fingerprint below
+ctx.require_srtp = true                       # no profile in common: handshake_failure
 ctx.max_version = DTLS::DTLS1_2_VERSION       # what browsers speak for WebRTC
 puts "a=fingerprint:sha-256 #{ctx.fingerprint}"
 
-remote_fingerprint = ARGV[0]                  # the offer's a=fingerprint:sha-256 value
 conn = DTLS::Connection.new(ctx, mtu: 1200).set_accept_state
+conn.expected_peer_fingerprint = ARGV[0]      # the offer's a=fingerprint; another one: bad_certificate
 sock = UDPSocket.new
 sock.bind("0.0.0.0", 40000)
 peer = nil
 
-until conn.handshake_completed?
-  if IO.select([sock], nil, nil, conn.dtlsv1_get_timeout || 1.0)
-    data, from = sock.recvfrom(2048)
-    next unless (20..63).cover?(data.getbyte(0))   # RFC 7983: DTLS; STUN and SRTP go elsewhere
-    peer = Socket.sockaddr_in(from[1], from[3])
-    conn.bio_write(data)
-    conn.do_handshake(exception: false)
-  else
-    conn.dtlsv1_handle_timeout                 # the last flight again
+begin
+  until conn.handshake_completed?
+    if IO.select([sock], nil, nil, conn.dtlsv1_get_timeout || 1.0)
+      data, from = sock.recvfrom(2048)
+      next unless (20..63).cover?(data.getbyte(0))   # RFC 7983: DTLS; STUN and SRTP go elsewhere
+      peer = Socket.sockaddr_in(from[1], from[3])
+      conn.bio_write(data)
+      conn.do_handshake(exception: false)
+    else
+      conn.dtlsv1_handle_timeout               # the last flight again
+    end
+    conn.bio_read_all.each { |d| sock.send(d, 0, peer) } if peer
   end
-  conn.bio_read_all.each { |d| sock.send(d, 0, peer) } if peer
+rescue DTLS::Error
+  conn.bio_read_all.each { |d| sock.send(d, 0, peer) } if peer   # the alert that tells the peer
+  raise
 end
 
-raise "not the peer in the SDP" unless conn.peer_fingerprint == remote_fingerprint
 profile = conn.selected_srtp_profile          # "SRTP_AEAD_AES_128_GCM"
-keys = conn.export_keying_material("EXTRACTOR-dtls_srtp", 56)   # 2x(16+12) for AEAD_AES_128_GCM
+# both directions' master key and salt: RFC 5764 4.2, RFC 7714 12
+length = { "SRTP_AES128_CM_SHA1_80" => 60, "SRTP_AES128_CM_SHA1_32" => 60,
+           "SRTP_AEAD_AES_128_GCM" => 56, "SRTP_AEAD_AES_256_GCM" => 88 }.fetch(profile)
+keys = conn.export_keying_material("EXTRACTOR-dtls_srtp", length)
+p [profile, keys.bytesize]
+
+# Keep handing DTLS datagrams in after the handshake: a peer that lost the
+# last flight sends its Finished again, and read_nonblock answers it.
+#   conn.bio_write(data); conn.read_nonblock(2048, exception: false)
+#   conn.bio_read_all.each { |d| sock.send(d, 0, peer) }
 ```
 
 ## API
@@ -83,6 +99,7 @@ keys = conn.export_keying_material("EXTRACTOR-dtls_srtp", 56)   # 2x(16+12) for 
 | `tlsext_use_srtp = "A:B"` | SRTP profiles offered, in preference order |
 | `min_version =`, `max_version =` | `DTLS::DTLS1_VERSION`, `DTLS::DTLS1_2_VERSION`, or nil |
 | `require_peer_cert = true` | ask for the peer's certificate and fail without one, accepting any chain |
+| `require_srtp = true` | refuse a peer with no SRTP profile in common, during the handshake |
 | `free` | release it; connections keep their own reference |
 
 `DTLS::Connection.new(ctx, mtu: 1200)`:
@@ -90,9 +107,10 @@ keys = conn.export_keying_material("EXTRACTOR-dtls_srtp", 56)   # 2x(16+12) for 
 | | |
 |---|---|
 | `set_accept_state`, `set_connect_state` | the server's role or the client's (SDP `a=setup`) |
+| `expected_peer_fingerprint = fp` | `"AB:CD:..."`, `"sha-256 AB:CD:..."` or an Array of them: the peer must present a certificate with one, or the handshake fails with bad_certificate |
 | `bio_write(datagram)` | a datagram that arrived |
 | `bio_read`, `bio_read_all` | the next datagram to send (nil when none), or all of them |
-| `do_handshake(exception: true)` | true when done; else `:wait_readable` or `DTLS::WaitReadable`; failure raises `DTLS::Error` |
+| `do_handshake(exception: true)` | true when done; else `:wait_readable` or `DTLS::WaitReadable`; failure raises `DTLS::Error`, with the alert for the peer in `bio_read` |
 | `handshake_completed?` | |
 | `dtlsv1_get_timeout` | seconds until a retransmit is due, or nil |
 | `dtlsv1_handle_timeout` | retransmits if due; true when it did |
@@ -113,17 +131,27 @@ A connection and its context hold OpenSSL memory until `close` and `free`.
   `BIO_s_dgram_mem` arrives only in 3.2.
 - Two OpenSSL 3.5+ peers may agree on DTLS 1.3, whose first flight can pass a
   1200-byte MTU; cap with `max_version = DTLS::DTLS1_2_VERSION` for WebRTC.
-- `require_peer_cert = true` does not validate a chain: a DTLS-SRTP peer's
-  certificate is self-signed, and what authenticates it is the fingerprint
-  the signalling carried. Compare `peer_fingerprint` with it before using the
-  keys.
+- No chain is validated: a DTLS-SRTP peer's certificate is self-signed, and
+  what authenticates it is the fingerprint the signalling carried. Set
+  `expected_peer_fingerprint` before the peer's certificate arrives and the
+  handshake refuses a mismatch with bad_certificate (RFC 5763), before
+  Finished, so the peer never sees the connection up. `require_peer_cert`
+  alone only asks for a certificate; then compare `peer_fingerprint` yourself
+  before using the keys.
+- Without `require_srtp`, a peer that offers no profile in common completes
+  the handshake and `selected_srtp_profile` is nil.
+- After the handshake, keep handing DTLS datagrams in: a peer that lost the
+  last flight retransmits its Finished, and `read_nonblock` (or
+  `do_handshake`) answers it into `bio_read`.
+- OpenSSL accepts a peer without the extended master secret extension
+  (RFC 7627) by default; browsers send it.
 - The cookie exchange (`DTLSv1_listen`) is not here: in WebRTC, ICE has already
   checked the address.
 
 ## Tests
 
 ```sh
-spin test                                   # in-process handshakes, timers, failures
+spin test                                   # in-process handshakes, timers, fingerprint and SRTP checks, failures
 spinel $(spin flags) examples/interop.rb -o interop
 ./interop client openssl                    # against `openssl s_server -dtls1_2`
 ./interop server openssl                    # against `openssl s_client -dtls1_2`

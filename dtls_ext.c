@@ -207,12 +207,15 @@ static BIO_METHOD *dtls_dq(void) {
 
 /* ---- the context ------------------------------------------------------- */
 
+static int dtls_hello_cb(SSL *ssl, int *al, void *arg);
+
 void *dtls_ctx_new(void) {
   dtls_err[0] = 0;
   if (!dtls_dq()) { dtls_note("BIO_meth_new"); return NULL; }
   SSL_CTX *ctx = SSL_CTX_new(DTLS_method());
   if (!ctx) { dtls_note("SSL_CTX_new"); return NULL; }
   SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+  SSL_CTX_set_client_hello_cb(ctx, dtls_hello_cb, NULL);
   return ctx;
 }
 
@@ -366,30 +369,109 @@ const char *dtls_ctx_cert_der(void *ctx) {
 
 /* ---- the connection ---------------------------------------------------- */
 
+#define DTLS_MAX_EXPECTED 8
+
+/* why the handshake failed, when it was this package that failed it */
+enum { DTLS_FAIL_NONE, DTLS_FAIL_FINGERPRINT, DTLS_FAIL_SRTP };
+
 typedef struct {
   SSL *ssl;
   BIO *rbio, *wbio;      /* owned by ssl */
+  int require_srtp;
+  int failure;
+  int n_expected;
+  struct {
+    const EVP_MD *md;
+    unsigned int len;
+    unsigned char digest[EVP_MAX_MD_SIZE];
+  } expected[DTLS_MAX_EXPECTED];
 } dtls_conn;
+
+static int dtls_conn_idx = -1;   /* the SSL's ex_data slot for its dtls_conn */
+
+static dtls_conn *dtls_conn_of(SSL *ssl) {
+  return ssl && dtls_conn_idx >= 0 ? SSL_get_ex_data(ssl, dtls_conn_idx) : NULL;
+}
 
 static SP_TLS int dtls_state;   /* the last read's: 0 data, 1 want read, 2 closed, 3 error */
 
 int dtls_conn_state(void) { return dtls_state; }
 
-void *dtls_conn_new(void *ctx, long mtu) {
+/* The verify callback every connection runs: any chain is taken (a DTLS-SRTP
+   peer's certificate is self-signed), and at the leaf the checks the
+   connection was given are made while the handshake can still refuse --
+   before Finished, so a peer that fails them never sees the connection up.
+   A fingerprint that matches none expected is X509_V_ERR_CERT_REJECTED,
+   which OpenSSL sends as bad_certificate (RFC 5763 5); a client whose
+   server agreed no SRTP profile refuses with handshake_failure. */
+static int dtls_verify(int ok, X509_STORE_CTX *store) {
+  (void)ok;
+  SSL *ssl = X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx());
+  dtls_conn *c = dtls_conn_of(ssl);
+  if (!c || X509_STORE_CTX_get_error_depth(store) != 0) return 1;
+  if (c->require_srtp && !SSL_is_server(ssl) && !SSL_get_selected_srtp_profile(ssl)) {
+    c->failure = DTLS_FAIL_SRTP;
+    X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+    return 0;
+  }
+  if (c->n_expected) {
+    X509 *leaf = X509_STORE_CTX_get_current_cert(store);
+    for (int i = 0; leaf && i < c->n_expected; i++) {
+      unsigned char d[EVP_MAX_MD_SIZE];
+      unsigned int n = 0;
+      if (X509_digest(leaf, c->expected[i].md, d, &n) == 1 && n == c->expected[i].len &&
+          memcmp(d, c->expected[i].digest, n) == 0)
+        return 1;
+    }
+    c->failure = DTLS_FAIL_FINGERPRINT;
+    X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_REJECTED);
+    return 0;
+  }
+  return 1;
+}
+
+/* A server that requires SRTP refuses a ClientHello whose use_srtp names no
+   profile it offers, with handshake_failure, before it answers at all. */
+static int dtls_hello_cb(SSL *ssl, int *al, void *arg) {
+  (void)arg;
+  dtls_conn *c = dtls_conn_of(ssl);
+  if (!c || !c->require_srtp) return SSL_CLIENT_HELLO_SUCCESS;
+  const unsigned char *ext = NULL;
+  size_t len = 0;
+  STACK_OF(SRTP_PROTECTION_PROFILE) *ours = SSL_get_srtp_profiles(ssl);
+  if (ours && SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_use_srtp, &ext, &len) && len >= 2) {
+    size_t n = ((size_t)ext[0] << 8) | ext[1];
+    for (size_t i = 0; i + 1 < n && 3 + i < len; i += 2) {
+      unsigned long id = ((unsigned long)ext[2 + i] << 8) | ext[3 + i];
+      for (int k = 0; k < sk_SRTP_PROTECTION_PROFILE_num(ours); k++)
+        if (sk_SRTP_PROTECTION_PROFILE_value(ours, k)->id == id) return SSL_CLIENT_HELLO_SUCCESS;
+    }
+  }
+  c->failure = DTLS_FAIL_SRTP;
+  *al = SSL_AD_HANDSHAKE_FAILURE;
+  return SSL_CLIENT_HELLO_ERROR;
+}
+
+void *dtls_conn_new(void *ctx, long mtu, long require_srtp) {
   dtls_err[0] = 0;
+  if (dtls_conn_idx < 0) dtls_conn_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
   dtls_conn *c = calloc(1, sizeof *c);
   if (!c) { dtls_note("out of memory"); return NULL; }
   c->ssl = SSL_new(ctx);
   c->rbio = BIO_new(dtls_dq());
   c->wbio = BIO_new(dtls_dq());
-  if (!c->ssl || !c->rbio || !c->wbio) {
+  if (!c->ssl || !c->rbio || !c->wbio || dtls_conn_idx < 0) {
     dtls_note("SSL_new");
     BIO_free(c->rbio); BIO_free(c->wbio); SSL_free(c->ssl); free(c);
     return NULL;
   }
   SSL_set_bio(c->ssl, c->rbio, c->wbio);
+  SSL_set_ex_data(c->ssl, dtls_conn_idx, c);
   SSL_set_options(c->ssl, SSL_OP_NO_QUERY_MTU);
   if (mtu > 0) SSL_set_mtu(c->ssl, mtu);
+  c->require_srtp = require_srtp != 0;
+  /* the context's mode, with this package's callback */
+  SSL_set_verify(c->ssl, SSL_get_verify_mode(c->ssl), dtls_verify);
   return c;
 }
 
@@ -400,8 +482,47 @@ void dtls_conn_free(void *vc) {
   free(c);
 }
 
+static void dtls_conn_verify_more(dtls_conn *c, int bits) {
+  SSL_set_verify(c->ssl, SSL_get_verify_mode(c->ssl) | bits, dtls_verify);
+}
+
 void dtls_conn_accept_state(void *vc) { SSL_set_accept_state(((dtls_conn *)vc)->ssl); }
-void dtls_conn_connect_state(void *vc) { SSL_set_connect_state(((dtls_conn *)vc)->ssl); }
+
+/* a client that requires SRTP looks at the server's answer when its
+   certificate is verified, so it verifies one */
+void dtls_conn_connect_state(void *vc) {
+  dtls_conn *c = vc;
+  SSL_set_connect_state(c->ssl);
+  if (c->require_srtp) dtls_conn_verify_more(c, SSL_VERIFY_PEER);
+}
+
+/* One fingerprint the peer's certificate may have, as SDP's a=fingerprint
+   spells it ("sha-256" and "AB:CD:..."): with any expected, the peer must
+   present a certificate, and one that matches none fails the handshake. */
+int dtls_conn_expect_fingerprint(void *vc, const char *digest, const char *hex) {
+  dtls_conn *c = vc;
+  if (c->n_expected >= DTLS_MAX_EXPECTED) { snprintf(dtls_err, sizeof dtls_err, "too many expected fingerprints"); return 0; }
+  const EVP_MD *md = EVP_get_digestbyname(digest);
+  if (!md) { snprintf(dtls_err, sizeof dtls_err, "unknown digest %.64s", digest); return 0; }
+  unsigned int want = (unsigned int)EVP_MD_get_size(md), n = 0;
+  unsigned char *d = c->expected[c->n_expected].digest;
+  for (const char *p = hex; *p; ) {
+    if (*p == ':') { p++; continue; }
+    int hi = OPENSSL_hexchar2int((unsigned char)p[0]);
+    int lo = p[1] ? OPENSSL_hexchar2int((unsigned char)p[1]) : -1;
+    if (hi < 0 || lo < 0 || n >= want) { n = want + 1; break; }
+    d[n++] = (unsigned char)(hi << 4 | lo);
+    p += 2;
+  }
+  if (n != want) { snprintf(dtls_err, sizeof dtls_err, "not a %.64s fingerprint", digest); return 0; }
+  c->expected[c->n_expected].md = md;
+  c->expected[c->n_expected].len = n;
+  c->n_expected++;
+  dtls_conn_verify_more(c, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT);
+  return 1;
+}
+
+void dtls_conn_clear_expected(void *vc) { ((dtls_conn *)vc)->n_expected = 0; }
 
 int dtls_conn_set_mtu(void *vc, long mtu) {
   dtls_conn *c = vc;
@@ -434,7 +555,8 @@ const char *dtls_conn_take(void *vc) {
   return r;
 }
 
-/* 1 done, 0 waiting for the peer, -1 failed (dtls_last_error says why) */
+/* 1 done, 0 waiting for the peer, -1 failed (dtls_last_error says why; the
+   alert telling the peer waits in the write queue) */
 int dtls_conn_handshake(void *vc) {
   dtls_conn *c = vc;
   dtls_err[0] = 0;
@@ -443,7 +565,15 @@ int dtls_conn_handshake(void *vc) {
   if (rc == 1) return 1;
   int e = SSL_get_error(c->ssl, rc);
   if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return 0;
-  dtls_note("handshake");
+  if (c->failure == DTLS_FAIL_FINGERPRINT) {
+    ERR_clear_error();
+    snprintf(dtls_err, sizeof dtls_err, "the peer's certificate matches no expected fingerprint");
+  } else if (c->failure == DTLS_FAIL_SRTP) {
+    ERR_clear_error();
+    snprintf(dtls_err, sizeof dtls_err, "no SRTP profile in common");
+  } else {
+    dtls_note("handshake");
+  }
   return -1;
 }
 

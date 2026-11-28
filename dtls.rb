@@ -12,7 +12,7 @@
 require "openssl"
 
 module DTLS
-  VERSION = "0.1.0"
+  VERSION = "0.2.0"
 
   # protocol versions, as OpenSSL numbers them, for min_version= / max_version=
   DTLS1_VERSION = 0xFEFF
@@ -41,7 +41,9 @@ module DTLS
     ffi_func :dtls_ctx_fingerprint, [:ptr, :str], :str
     ffi_func :dtls_ctx_cert_der, [:ptr], :binstr
 
-    ffi_func :dtls_conn_new, [:ptr, :long], :ptr
+    ffi_func :dtls_conn_new, [:ptr, :long, :long], :ptr
+    ffi_func :dtls_conn_expect_fingerprint, [:ptr, :str, :str], :int
+    ffi_func :dtls_conn_clear_expected, [:ptr], :void
     ffi_func :dtls_conn_free, [:ptr], :void
     ffi_func :dtls_conn_accept_state, [:ptr], :void
     ffi_func :dtls_conn_connect_state, [:ptr], :void
@@ -84,6 +86,7 @@ module DTLS
       DTLS.raise_error("SSL_CTX_new") if @ctx.nil?
       @min_version = 0
       @max_version = 0
+      @require_srtp = false
     end
 
     # An OpenSSL::X509::Certificate, or its DER or PEM as a String.
@@ -146,6 +149,21 @@ module DTLS
       on
     end
 
+    # Refuse a peer with no SRTP profile in common, during the handshake: a
+    # server answers such a ClientHello with handshake_failure, and a client
+    # refuses a ServerHello that selected none when the server's certificate
+    # arrives. Without it a handshake can complete with
+    # Connection#selected_srtp_profile nil. Applies to connections made
+    # after it is set.
+    def require_srtp=(on)
+      @require_srtp = on ? true : false
+      on
+    end
+
+    def require_srtp?
+      @require_srtp
+    end
+
     # This context's certificate's fingerprint as SDP's a=fingerprint
     # spells it: "AB:CD:...". "" without a certificate.
     def fingerprint(digest = "sha-256")
@@ -178,7 +196,7 @@ module DTLS
   class Connection
     # The largest datagram OpenSSL is to send; 1200 is WebRTC's usual.
     def initialize(context, mtu: 1200)
-      @conn = Native.dtls_conn_new(context.handle, mtu)
+      @conn = Native.dtls_conn_new(context.handle, mtu, context.require_srtp? ? 1 : 0)
       DTLS.raise_error("SSL_new") if @conn.nil?
     end
 
@@ -192,6 +210,27 @@ module DTLS
     def set_connect_state
       Native.dtls_conn_connect_state(handle)
       self
+    end
+
+    # The fingerprint the peer's certificate must have, from the remote
+    # description: "AB:CD:..." (SHA-256), or SDP's whole a=fingerprint value
+    # "sha-256 AB:CD:...", or an Array of them (any one matching is enough).
+    # The peer must then present a certificate, and one that matches none
+    # fails the handshake while it can still refuse: the peer gets a
+    # bad_certificate alert (RFC 5763) instead of seeing the connection up.
+    # Set it before the peer's certificate arrives.
+    def expected_peer_fingerprint=(value)
+      Native.dtls_conn_clear_expected(handle)
+      list = value.is_a?(Array) ? value : [value]
+      list.each do |fp|
+        sp = fp.index(" ")
+        digest = sp.nil? ? "sha-256" : fp[0, sp]
+        hex = sp.nil? ? fp : fp[sp + 1, fp.length - sp - 1].strip
+        if Native.dtls_conn_expect_fingerprint(handle, DTLS.digest_name(digest), hex) != 1
+          DTLS.raise_error("expected_peer_fingerprint=")
+        end
+      end
+      value
     end
 
     def mtu=(mtu)
@@ -222,8 +261,9 @@ module DTLS
 
     # Runs the handshake as far as the datagrams so far allow: true once it
     # is done; until then :wait_readable with exception: false, and
-    # DTLS::WaitReadable otherwise. A failure raises
-    # DTLS::Error either way. Drain #bio_read after each call.
+    # DTLS::WaitReadable otherwise. A failure raises DTLS::Error either way;
+    # the alert that tells the peer is then waiting in #bio_read. Drain
+    # #bio_read after each call, failed or not.
     def do_handshake(exception: true)
       rc = Native.dtls_conn_handshake(handle)
       return true if rc == 1
