@@ -378,7 +378,10 @@ typedef struct {
   SSL *ssl;
   BIO *rbio, *wbio;      /* owned by ssl */
   int require_srtp;
+  int await_fp;          /* hold the peer's flight until a fingerprint is expected */
+  int leaf_seen;         /* the peer's certificate has been verified */
   int failure;
+  dtls_queue held;       /* datagrams held for the fingerprint, in arrival order */
   int n_expected;
   struct {
     const EVP_MD *md;
@@ -414,6 +417,7 @@ static int dtls_verify(int ok, X509_STORE_CTX *store) {
     X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
     return 0;
   }
+  c->leaf_seen = 1;
   if (c->n_expected) {
     X509 *leaf = X509_STORE_CTX_get_current_cert(store);
     for (int i = 0; leaf && i < c->n_expected; i++) {
@@ -452,7 +456,8 @@ static int dtls_hello_cb(SSL *ssl, int *al, void *arg) {
   return SSL_CLIENT_HELLO_ERROR;
 }
 
-void *dtls_conn_new(void *ctx, long mtu, long require_srtp) {
+/* flags: 1 require SRTP, 2 hold the peer's flight for its fingerprint */
+void *dtls_conn_new(void *ctx, long mtu, long flags) {
   dtls_err[0] = 0;
   if (dtls_conn_idx < 0) dtls_conn_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
   dtls_conn *c = calloc(1, sizeof *c);
@@ -469,7 +474,8 @@ void *dtls_conn_new(void *ctx, long mtu, long require_srtp) {
   SSL_set_ex_data(c->ssl, dtls_conn_idx, c);
   SSL_set_options(c->ssl, SSL_OP_NO_QUERY_MTU);
   if (mtu > 0) SSL_set_mtu(c->ssl, mtu);
-  c->require_srtp = require_srtp != 0;
+  c->require_srtp = (flags & 1) != 0;
+  c->await_fp = (flags & 2) != 0;
   /* the context's mode, with this package's callback */
   SSL_set_verify(c->ssl, SSL_get_verify_mode(c->ssl), dtls_verify);
   return c;
@@ -479,6 +485,7 @@ void dtls_conn_free(void *vc) {
   dtls_conn *c = vc;
   if (!c) return;
   SSL_free(c->ssl);      /* frees both BIOs */
+  dtls_dq_clear(&c->held);
   free(c);
 }
 
@@ -488,12 +495,47 @@ static void dtls_conn_verify_more(dtls_conn *c, int bits) {
 
 void dtls_conn_accept_state(void *vc) { SSL_set_accept_state(((dtls_conn *)vc)->ssl); }
 
-/* a client that requires SRTP looks at the server's answer when its
-   certificate is verified, so it verifies one */
+/* A client always runs the verify callback on the server's certificate (any
+   chain is taken): it is where a client that requires SRTP looks at the
+   server's answer, where an expected fingerprint is compared, and how a
+   fingerprint given too late is told from one given in time. */
 void dtls_conn_connect_state(void *vc) {
   dtls_conn *c = vc;
   SSL_set_connect_state(c->ssl);
-  if (c->require_srtp) dtls_conn_verify_more(c, SSL_VERIFY_PEER);
+  dtls_conn_verify_more(c, SSL_VERIFY_PEER);
+}
+
+static int dtls_awaiting(dtls_conn *c) {
+  return c->await_fp && c->n_expected == 0 && !SSL_is_init_finished(c->ssl);
+}
+
+/* What may go on while the fingerprint is awaited: an alert, and the
+   handshake message that comes before the peer's certificate -- a server's
+   ClientHello (all its fragments), a client's HelloVerifyRequest. The
+   rest of the peer's flight carries or follows its certificate, and is
+   held. */
+static int dtls_holds(dtls_conn *c, const unsigned char *d, size_t len) {
+  if (len < 13) return 0;                       /* no record: OpenSSL drops it */
+  if (d[0] == 21) return 0;                     /* alert */
+  int epoch = (d[3] << 8) | d[4];
+  if (d[0] == 22 && epoch == 0 && len >= 14) {
+    int msg = d[13];
+    if (SSL_is_server(c->ssl) ? msg == 1 : msg == 3) return 0;
+  }
+  return 1;
+}
+
+#define DTLS_MAX_HELD 64
+
+static void dtls_release_held(dtls_conn *c) {
+  while (c->held.head) {
+    dtls_dgram *d = c->held.head;
+    c->held.head = d->next;
+    BIO_write(c->rbio, d->data, (int)d->len);
+    free(d);
+  }
+  c->held.tail = NULL;
+  c->held.count = 0;
 }
 
 /* One fingerprint the peer's certificate may have, as SDP's a=fingerprint
@@ -501,6 +543,20 @@ void dtls_conn_connect_state(void *vc) {
    present a certificate, and one that matches none fails the handshake. */
 int dtls_conn_expect_fingerprint(void *vc, const char *digest, const char *hex) {
   dtls_conn *c = vc;
+  /* a fingerprint that can no longer be checked is refused, not ignored */
+  if (SSL_is_init_finished(c->ssl)) {
+    snprintf(dtls_err, sizeof dtls_err, "the handshake is complete: compare peer_fingerprint instead");
+    return 0;
+  }
+  if (c->leaf_seen) {
+    snprintf(dtls_err, sizeof dtls_err, "the peer's certificate was already verified: compare peer_fingerprint instead");
+    return 0;
+  }
+  if (SSL_is_server(c->ssl) && !SSL_in_before(c->ssl) && !(SSL_get_verify_mode(c->ssl) & SSL_VERIFY_PEER)) {
+    snprintf(dtls_err, sizeof dtls_err,
+             "the server's first flight asked for no certificate: set require_peer_cert or require_peer_fingerprint on the context");
+    return 0;
+  }
   if (c->n_expected >= DTLS_MAX_EXPECTED) { snprintf(dtls_err, sizeof dtls_err, "too many expected fingerprints"); return 0; }
   const EVP_MD *md = EVP_get_digestbyname(digest);
   if (!md) { snprintf(dtls_err, sizeof dtls_err, "unknown digest %.64s", digest); return 0; }
@@ -519,7 +575,13 @@ int dtls_conn_expect_fingerprint(void *vc, const char *digest, const char *hex) 
   c->expected[c->n_expected].len = n;
   c->n_expected++;
   dtls_conn_verify_more(c, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT);
+  dtls_release_held(c);    /* the flight that waited goes on, and is checked */
   return 1;
+}
+
+int dtls_conn_awaiting_fingerprint(void *vc) {
+  dtls_conn *c = vc;
+  return dtls_awaiting(c) && c->held.count > 0;
 }
 
 void dtls_conn_clear_expected(void *vc) { ((dtls_conn *)vc)->n_expected = 0; }
@@ -529,9 +591,21 @@ int dtls_conn_set_mtu(void *vc, long mtu) {
   return (int)SSL_set_mtu(c->ssl, mtu);
 }
 
-/* a datagram that arrived */
+/* a datagram that arrived; held while the peer's fingerprint is awaited */
 int dtls_conn_feed(void *vc, const char *data, size_t len) {
   dtls_conn *c = vc;
+  if (dtls_awaiting(c) && dtls_holds(c, (const unsigned char *)data, len)) {
+    if (c->held.count >= DTLS_MAX_HELD) return 1;      /* a retransmission: dropped */
+    dtls_dgram *d = malloc(sizeof *d + len);
+    if (!d) return 0;
+    d->next = NULL;
+    d->len = len;
+    memcpy(d->data, data, len);
+    if (c->held.tail) c->held.tail->next = d; else c->held.head = d;
+    c->held.tail = d;
+    c->held.count++;
+    return 1;
+  }
   return BIO_write(c->rbio, data, (int)len) == (int)len;
 }
 
@@ -555,8 +629,9 @@ const char *dtls_conn_take(void *vc) {
   return r;
 }
 
-/* 1 done, 0 waiting for the peer, -1 failed (dtls_last_error says why; the
-   alert telling the peer waits in the write queue) */
+/* 1 done, 0 waiting for the peer, 2 waiting for the peer's fingerprint (its
+   flight is held), -1 failed (dtls_last_error says why; the alert telling
+   the peer waits in the write queue) */
 int dtls_conn_handshake(void *vc) {
   dtls_conn *c = vc;
   dtls_err[0] = 0;
@@ -564,7 +639,8 @@ int dtls_conn_handshake(void *vc) {
   int rc = SSL_do_handshake(c->ssl);
   if (rc == 1) return 1;
   int e = SSL_get_error(c->ssl, rc);
-  if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return 0;
+  if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
+    return dtls_awaiting(c) && c->held.count > 0 ? 2 : 0;
   if (c->failure == DTLS_FAIL_FINGERPRINT) {
     ERR_clear_error();
     snprintf(dtls_err, sizeof dtls_err, "the peer's certificate matches no expected fingerprint");

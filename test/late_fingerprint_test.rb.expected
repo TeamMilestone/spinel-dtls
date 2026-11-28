@@ -1,0 +1,16 @@
+[:wait_readable, :wait_readable]
+[:wait_readable, :wait_fingerprint]
+[true, false]
+false
+[:wait_readable, true]
+[true, true, true]
+[:wait_readable, "the peer's certificate matches no expected fingerprint"]
+[:got_bad_certificate, "the peer's certificate matches no expected fingerprint"]
+[false, false]
+[:wait_readable, :wait_readable]
+[:wait_fingerprint, :wait_readable]
+[true, true]
+"the server's first flight asked for no certificate: set require_peer_cert or require_peer_fingerprint on the context"
+"the peer's certificate was already verified: compare peer_fingerprint instead"
+"the handshake is complete: compare peer_fingerprint instead"
+[ArgumentError, "no fingerprint given"]

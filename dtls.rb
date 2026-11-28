@@ -12,7 +12,7 @@
 require "openssl"
 
 module DTLS
-  VERSION = "0.2.0"
+  VERSION = "0.3.0"
 
   # protocol versions, as OpenSSL numbers them, for min_version= / max_version=
   DTLS1_VERSION = 0xFEFF
@@ -23,6 +23,10 @@ module DTLS
   # Raised by do_handshake and read_nonblock (with exception: true) when
   # they wait for the peer's datagrams.
   class WaitReadable < Error; end
+
+  # Raised by do_handshake (exception: true) while the peer's flight is held
+  # for its fingerprint (Context#require_peer_fingerprint=).
+  class WaitFingerprint < WaitReadable; end
 
   module Native
     ffi_lib "ssl"
@@ -44,6 +48,7 @@ module DTLS
     ffi_func :dtls_conn_new, [:ptr, :long, :long], :ptr
     ffi_func :dtls_conn_expect_fingerprint, [:ptr, :str, :str], :int
     ffi_func :dtls_conn_clear_expected, [:ptr], :void
+    ffi_func :dtls_conn_awaiting_fingerprint, [:ptr], :int
     ffi_func :dtls_conn_free, [:ptr], :void
     ffi_func :dtls_conn_accept_state, [:ptr], :void
     ffi_func :dtls_conn_connect_state, [:ptr], :void
@@ -87,6 +92,7 @@ module DTLS
       @min_version = 0
       @max_version = 0
       @require_srtp = false
+      @require_peer_fingerprint = false
     end
 
     # An OpenSSL::X509::Certificate, or its DER or PEM as a String.
@@ -164,6 +170,25 @@ module DTLS
       @require_srtp
     end
 
+    # Every connection checks the peer's certificate against a fingerprint
+    # it is given with Connection#expected_peer_fingerprint=, and its
+    # handshake waits for one: the part of the peer's flight that carries
+    # the certificate is held, do_handshake answers :wait_fingerprint, and
+    # the fingerprint, once given, releases the flight into the handshake,
+    # which refuses a mismatch with bad_certificate. For a fingerprint that
+    # may arrive after the peer's first datagrams, as an SDP answer can
+    # arrive after the ClientHello (RFC 5763 5). Asks for the peer's
+    # certificate (require_peer_cert). Applies to connections made after it.
+    def require_peer_fingerprint=(on)
+      @require_peer_fingerprint = on ? true : false
+      self.require_peer_cert = true if on
+      on
+    end
+
+    def require_peer_fingerprint?
+      @require_peer_fingerprint
+    end
+
     # This context's certificate's fingerprint as SDP's a=fingerprint
     # spells it: "AB:CD:...". "" without a certificate.
     def fingerprint(digest = "sha-256")
@@ -196,7 +221,8 @@ module DTLS
   class Connection
     # The largest datagram OpenSSL is to send; 1200 is WebRTC's usual.
     def initialize(context, mtu: 1200)
-      @conn = Native.dtls_conn_new(context.handle, mtu, context.require_srtp? ? 1 : 0)
+      flags = (context.require_srtp? ? 1 : 0) + (context.require_peer_fingerprint? ? 2 : 0)
+      @conn = Native.dtls_conn_new(context.handle, mtu, flags)
       DTLS.raise_error("SSL_new") if @conn.nil?
     end
 
@@ -218,10 +244,15 @@ module DTLS
     # The peer must then present a certificate, and one that matches none
     # fails the handshake while it can still refuse: the peer gets a
     # bad_certificate alert (RFC 5763) instead of seeing the connection up.
-    # Set it before the peer's certificate arrives.
+    # Set it before the peer's certificate arrives, or with the context's
+    # require_peer_fingerprint whenever it is known. Set where it can no
+    # longer be checked -- the handshake complete, the certificate already
+    # verified, or a server's first flight sent without asking for one --
+    # it raises DTLS::Error rather than check nothing.
     def expected_peer_fingerprint=(value)
-      Native.dtls_conn_clear_expected(handle)
       list = value.is_a?(Array) ? value : [value]
+      raise ArgumentError, "no fingerprint given" if list.empty?
+      Native.dtls_conn_clear_expected(handle)
       list.each do |fp|
         sp = fp.index(" ")
         digest = sp.nil? ? "sha-256" : fp[0, sp]
@@ -261,15 +292,27 @@ module DTLS
 
     # Runs the handshake as far as the datagrams so far allow: true once it
     # is done; until then :wait_readable with exception: false, and
-    # DTLS::WaitReadable otherwise. A failure raises DTLS::Error either way;
+    # DTLS::WaitReadable otherwise (:wait_fingerprint and
+    # DTLS::WaitFingerprint while the peer's flight waits for its
+    # fingerprint). A failure raises DTLS::Error either way;
     # the alert that tells the peer is then waiting in #bio_read. Drain
     # #bio_read after each call, failed or not.
     def do_handshake(exception: true)
       rc = Native.dtls_conn_handshake(handle)
       return true if rc == 1
       DTLS.raise_error("handshake") if rc < 0
+      if rc == 2
+        raise WaitFingerprint, "the handshake waits for the peer's fingerprint" if exception
+        return :wait_fingerprint
+      end
       raise WaitReadable, "the handshake waits for the peer" if exception
       :wait_readable
+    end
+
+    # The peer's flight is held until expected_peer_fingerprint= is given
+    # (Context#require_peer_fingerprint=).
+    def waiting_for_fingerprint?
+      Native.dtls_conn_awaiting_fingerprint(handle) == 1
     end
 
     def handshake_completed?

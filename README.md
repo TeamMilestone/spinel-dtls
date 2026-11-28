@@ -20,11 +20,14 @@ program's own `OpenSSL::X509::Certificate` and `OpenSSL::PKey` objects.
 ## Install
 
 ```sh
-spin add dtls --git https://github.com/TeamMilestone/spinel-dtls --ref v0.2.0
+spin add dtls --git https://github.com/TeamMilestone/spinel-dtls --ref v0.3.0
 ```
 
 `--ref` takes a tag or a branch (spin clones with `git clone --branch`), not a
-commit SHA; each release is tagged `vX.Y.Z`.
+commit SHA; each release is tagged `vX.Y.Z`. To move to a newer release,
+change `ref` in spin.toml and run `spin lock`. A spin that predates
+recording the ref in spin.lock keeps the old commit there whatever the new
+ref says; with one, delete the `[lock.dtls]` entry before `spin lock`.
 
 It needs OpenSSL's headers and libraries (`libssl-dev` on Debian and Ubuntu,
 `openssl@3` from Homebrew). spin compiles the package's C with the flags
@@ -100,6 +103,7 @@ p [profile, keys.bytesize]
 | `min_version =`, `max_version =` | `DTLS::DTLS1_VERSION`, `DTLS::DTLS1_2_VERSION`, or nil |
 | `require_peer_cert = true` | ask for the peer's certificate and fail without one, accepting any chain |
 | `require_srtp = true` | refuse a peer with no SRTP profile in common, during the handshake |
+| `require_peer_fingerprint = true` | every connection waits for `expected_peer_fingerprint=` before the peer's certificate is taken (implies `require_peer_cert`) |
 | `free` | release it; connections keep their own reference |
 
 `DTLS::Connection.new(ctx, mtu: 1200)`:
@@ -107,10 +111,11 @@ p [profile, keys.bytesize]
 | | |
 |---|---|
 | `set_accept_state`, `set_connect_state` | the server's role or the client's (SDP `a=setup`) |
-| `expected_peer_fingerprint = fp` | `"AB:CD:..."`, `"sha-256 AB:CD:..."` or an Array of them: the peer must present a certificate with one, or the handshake fails with bad_certificate |
+| `expected_peer_fingerprint = fp` | `"AB:CD:..."`, `"sha-256 AB:CD:..."` or an Array of them: the peer must present a certificate with one, or the handshake fails with bad_certificate; raises where it could no longer be checked |
+| `waiting_for_fingerprint?` | the peer's flight is held for `expected_peer_fingerprint=` |
 | `bio_write(datagram)` | a datagram that arrived |
 | `bio_read`, `bio_read_all` | the next datagram to send (nil when none), or all of them |
-| `do_handshake(exception: true)` | true when done; else `:wait_readable` or `DTLS::WaitReadable`; failure raises `DTLS::Error`, with the alert for the peer in `bio_read` |
+| `do_handshake(exception: true)` | true when done; else `:wait_readable` or `DTLS::WaitReadable` (`:wait_fingerprint` / `DTLS::WaitFingerprint` while the flight is held); failure raises `DTLS::Error`, with the alert for the peer in `bio_read` |
 | `handshake_completed?` | |
 | `dtlsv1_get_timeout` | seconds until a retransmit is due, or nil |
 | `dtlsv1_handle_timeout` | retransmits if due; true when it did |
@@ -138,6 +143,19 @@ A connection and its context hold OpenSSL memory until `close` and `free`.
   Finished, so the peer never sees the connection up. `require_peer_cert`
   alone only asks for a certificate; then compare `peer_fingerprint` yourself
   before using the keys.
+- The fingerprint can arrive after the peer's first datagrams: an offer sent
+  with `a=setup:passive` lets the answerer's ClientHello reach the offerer
+  before the SDP answer that carries its fingerprint (RFC 5763 5). With the
+  context's `require_peer_fingerprint`, the part of the peer's flight that
+  carries its certificate is held (do_handshake answers `:wait_fingerprint`)
+  until `expected_peer_fingerprint=` is given, then released into the
+  handshake, which checks it as if it had been there all along. Only the
+  ClientHello (for a server) or the HelloVerifyRequest (for a client) and
+  alerts go on meanwhile. This works on every OpenSSL from 3.0, in either role.
+- `expected_peer_fingerprint=` given where it can no longer be checked -- the
+  handshake complete, the peer's certificate already verified, or a server's
+  first flight sent without asking for a certificate -- raises `DTLS::Error`
+  instead of checking nothing; an empty Array raises `ArgumentError`.
 - Without `require_srtp`, a peer that offers no profile in common completes
   the handshake and `selected_srtp_profile` is nil.
 - After the handshake, keep handing DTLS datagrams in: a peer that lost the
@@ -151,7 +169,7 @@ A connection and its context hold OpenSSL memory until `close` and `free`.
 ## Tests
 
 ```sh
-spin test                                   # in-process handshakes, timers, fingerprint and SRTP checks, failures
+spin test                                   # in-process handshakes, timers, fingerprint (also late) and SRTP checks, failures
 spinel $(spin flags) examples/interop.rb -o interop
 ./interop client openssl                    # against `openssl s_server -dtls1_2`
 ./interop server openssl                    # against `openssl s_client -dtls1_2`
