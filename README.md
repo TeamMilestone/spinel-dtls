@@ -20,14 +20,15 @@ program's own `OpenSSL::X509::Certificate` and `OpenSSL::PKey` objects.
 ## Install
 
 ```sh
-spin add dtls --git https://github.com/TeamMilestone/spinel-dtls --ref v0.3.0
+spin add dtls --git https://github.com/TeamMilestone/spinel-dtls --ref v0.3.1
 ```
 
 `--ref` takes a tag or a branch (spin clones with `git clone --branch`), not a
 commit SHA; each release is tagged `vX.Y.Z`. To move to a newer release,
-change `ref` in spin.toml and run `spin lock`. A spin that predates
-recording the ref in spin.lock keeps the old commit there whatever the new
-ref says; with one, delete the `[lock.dtls]` entry before `spin lock`.
+change `ref` in spin.toml and run `spin lock`. A spin without
+[matz/spinel#12760](https://github.com/matz/spinel/pull/12760) keeps the old
+commit in spin.lock whatever the new ref says; with one, delete the
+`[lock.dtls]` entry before `spin lock`.
 
 It needs OpenSSL's headers and libraries (`libssl-dev` on Debian and Ubuntu,
 `openssl@3` from Homebrew). spin compiles the package's C with the flags
