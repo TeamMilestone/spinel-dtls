@@ -135,8 +135,9 @@ A connection and its context hold OpenSSL memory until `close` and `free`.
 - Datagram boundaries are kept by a BIO of the package's own, a queue of whole
   datagrams, on every OpenSSL from 3.0; `BIO_s_mem` runs records together, and
   `BIO_s_dgram_mem` arrives only in 3.2.
-- Two OpenSSL 3.5+ peers may agree on DTLS 1.3, whose first flight can pass a
-  1200-byte MTU; cap with `max_version = DTLS::DTLS1_2_VERSION` for WebRTC.
+- DTLS 1.3 arrived in OpenSSL 4.1.0. Two 4.1+ peers may agree on it, and its
+  first flight can pass a 1200-byte MTU; cap with
+  `max_version = DTLS::DTLS1_2_VERSION` for WebRTC.
 - No chain is validated: a DTLS-SRTP peer's certificate is self-signed, and
   what authenticates it is the fingerprint the signalling carried. Set
   `expected_peer_fingerprint` before the peer's certificate arrives and the

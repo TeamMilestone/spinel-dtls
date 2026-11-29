@@ -132,7 +132,7 @@ module DTLS
     end
 
     # DTLS1_VERSION or DTLS1_2_VERSION; nil leaves OpenSSL's bound. A
-    # browser speaks DTLS 1.2 for WebRTC; two OpenSSL 3.5+ peers may
+    # browser speaks DTLS 1.2 for WebRTC; two OpenSSL 4.1+ peers may
     # otherwise agree on DTLS 1.3, whose first flight is larger.
     def min_version=(version)
       @min_version = version.nil? ? 0 : version
