@@ -182,11 +182,13 @@ their `.expected` snapshots are Spinel's output, not CRuby's.
 
 ## Upstream
 
-The same shape was proposed to CRuby's openssl as `OpenSSL::SSL::Connection`
-([ruby/openssl#1169](https://github.com/ruby/openssl/issues/1169)); Spinel
+DTLS was proposed to CRuby's openssl in
+[ruby/openssl#1169](https://github.com/ruby/openssl/issues/1169), and Spinel
 follows CRuby's API ([matz/spinel#12740](https://github.com/matz/spinel/issues/12740)).
-If ruby/openssl takes it, Spinel's bundled openssl can follow, and this
-package's names are meant to carry over.
+The maintainer prefers an `SSLSocket`-style DTLS socket over a datagram
+transport to this package's memory-BIO connection. So when ruby/openssl has
+DTLS, Spinel's bundled openssl follows that API, and code on this package
+moves to it; the names here will not carry over.
 
 ## License
 
